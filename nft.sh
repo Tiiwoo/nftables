@@ -2,7 +2,6 @@
 
 set -o pipefail
 
-NFT_CONF="${NFT_CONF:-/etc/nftables.conf}"
 SYSCTL_FILE="${SYSCTL_FILE:-/etc/sysctl.d/99-nft-generic-forward.conf}"
 NFTMGR_INSTALL_PATH="${NFTMGR_INSTALL_PATH:-/usr/local/libexec/nft-forward}"
 NFTMGR_SYSTEMD_DIR="${NFTMGR_SYSTEMD_DIR:-/etc/systemd/system}"
@@ -10,13 +9,28 @@ NFTMGR_LOCK_FILE="${NFTMGR_LOCK_FILE:-/run/nft-forward.lock}"
 MANAGED_BEGIN="# === nft.sh managed records begin ==="
 MANAGED_END="# === nft.sh managed records end ==="
 NAT_TABLE="nft_mgr_nat"
-DOCKER_FILTER_TABLE="filter"
+DNAT_LABEL=127
 DOCKER_USER_CHAIN="DOCKER-USER"
 FORWARD_CHAIN="nft_mgr_forward"
 FORWARD_JUMP_COMMENT="nft_sh_managed_forward_jump"
 FORWARD_RULE_COMMENT="nft_sh_managed_forward"
 LEGACY_FORWARD_JUMP_COMMENT="nft.sh managed forward jump"
 SOURCE_ANY="any"
+
+# Keep existing installations on their saved path. A # RULE comment alone
+# does not identify a managed file when it also contains a system firewall.
+if [[ -z "${NFT_CONF:-}" ]]; then
+  NFT_CONF=/etc/nft-forward.conf
+  if [[ ! -e "$NFT_CONF" && -f /etc/nftables.conf ]] &&
+    awk -v marker="$MANAGED_BEGIN" -v table="$NAT_TABLE" '
+      $0 == marker || ($1 == "table" && $2 == "ip" && $3 == table) { managed=1 }
+      $1 == "#" && $2 == "RULE" { records=1 }
+      NF && $1 !~ /^#/ { body=1 }
+      END { exit !(managed || (records && !body)) }
+    ' /etc/nftables.conf; then
+    NFT_CONF=/etc/nftables.conf
+  fi
+fi
 
 NFTMGR_TEST_MODE="${NFTMGR_TEST_MODE:-0}"
 NFTMGR_SKIP_ROOT_CHECK="${NFTMGR_SKIP_ROOT_CHECK:-0}"
@@ -52,7 +66,7 @@ require_root() {
 confirm() {
   local prompt="$1"
   local answer answer_lower
-  read -r -p "$prompt" answer
+  read -r -p "$prompt" answer || return 1
   answer_lower="$(to_lower "$answer")"
   case "$answer_lower" in
     y|yes) return 0 ;;
@@ -63,7 +77,7 @@ confirm() {
 confirm_default_yes() {
   local prompt="$1"
   local answer answer_lower
-  read -r -p "$prompt" answer
+  read -r -p "$prompt" answer || return 1
   answer_lower="$(to_lower "$answer")"
   case "$answer_lower" in
     ""|y|yes) return 0 ;;
@@ -75,6 +89,12 @@ valid_port() {
   local p="$1"
   [[ "$p" =~ ^[0-9]+$ ]] || return 1
   ((p >= 1 && p <= 65535))
+}
+
+valid_mss() {
+  local mss="$1"
+  [[ "$mss" == 0 ]] && return 0
+  [[ "$mss" =~ ^[1-9][0-9]{2,3}$ ]] && ((mss >= 536 && mss <= 9000))
 }
 
 valid_ipv4() {
@@ -209,77 +229,26 @@ parse_rule_line() {
 }
 
 load_records() {
-  local allow_runtime="${1:-1}"
-  local line parsed legacy_lines records_file="$NFT_CONF" runtime_file=""
-  local metadata=0 key rec proto local_port
+  local allow_runtime="${1:-1}" runtime_file
+  local key rec proto local_port
   local -A seen=()
   RECORDS=()
+  TCP_MSS=0
   HISTORICAL_NAT_RECORDS=()
   HISTORICAL_NAT_CONFIG=0
 
-  if [[ -f "$NFT_CONF" ]]; then
-    while IFS= read -r line || [[ -n "$line" ]]; do
-      if [[ "$line" =~ ^[[:space:]]*#[[:space:]]+RULE([[:space:]]|$) ]]; then
-        metadata=1
-        if ! parsed="$(parse_rule_line "$line")"; then
-          echo "Invalid managed rule in $NFT_CONF: $line" >&2
-          return 1
-        fi
-        RECORDS+=("$parsed")
-      elif [[ "$line" == "$MANAGED_BEGIN" ]]; then
-        metadata=1
-      fi
-    done < "$NFT_CONF"
-    if ! awk '
-      /^[[:space:]]*#/ { next }
-      $1 == "table" && !($2 == "ip" && ($3 == "nft_mgr_nat" || $3 == "nft_mgr_filter")) { exit 1 }
-      depth == 0 && NF && $1 != "table" && !($1 == "flush" && $2 == "ruleset") { exit 1 }
-      { text=$0; depth+=gsub(/\{/, "{", text)-gsub(/\}/, "}", text) }
-      END { if (depth != 0) exit 1 }
-    ' "$NFT_CONF"; then
-      if ((metadata == 1)) && is_historical_nat_config "$NFT_CONF"; then
-        HISTORICAL_NAT_CONFIG=1
-        HISTORICAL_NAT_RECORDS=("${RECORDS[@]}")
-      else
-        echo "Config contains other firewall tables/includes; refusing to replace $NFT_CONF." >&2
-        echo "Use NFT_CONF=/etc/nft-forward.conf with repair to import only the running nft_mgr_nat table." >&2
-        return 1
-      fi
-    fi
-  fi
-
-  if ((metadata == 0)); then
-    if [[ -s "$NFT_CONF" ]]; then
-      if ! legacy_lines="$(legacy_dnat_lines "$NFT_CONF")"; then
-        echo "Refusing to overwrite an unrecognized config: $NFT_CONF" >&2
-        echo "For runtime-only rules, use NFT_CONF=/etc/nft-forward.conf with repair." >&2
-        return 1
-      fi
-    elif [[ "$allow_runtime" == 1 ]] && ! is_enabled "$NFTMGR_TEST_MODE" && table_exists "$NAT_TABLE"; then
-      runtime_file="$(mktemp)" || return 1
-      if ! nft -s list table ip "$NAT_TABLE" > "$runtime_file"; then
-        rm -f "$runtime_file"
-        return 1
-      fi
-      records_file="$runtime_file"
-      legacy_lines="$(legacy_dnat_lines "$records_file")" || { rm -f "$runtime_file"; return 1; }
-    elif [[ "$allow_runtime" != 1 ]]; then
-      echo "Saved rules are missing: $NFT_CONF. Run repair first." >&2
+  if [[ -s "$NFT_CONF" ]]; then
+    read_records_file "$NFT_CONF" || return 1
+  elif [[ "$allow_runtime" != 1 ]]; then
+    echo "Saved rules are missing: $NFT_CONF. Run repair first." >&2
+    return 1
+  elif ! is_enabled "$NFTMGR_TEST_MODE" && table_exists "$NAT_TABLE"; then
+    runtime_file="$(mktemp)" || return 1
+    if ! nft -s list table ip "$NAT_TABLE" > "$runtime_file" || ! read_records_file "$runtime_file"; then
+      rm -f "$runtime_file"
       return 1
-    else
-      return 0
     fi
-
-    while IFS= read -r line; do
-      [[ -n "$line" ]] || continue
-      if ! parsed="$(parse_legacy_dnat_line "$line")"; then
-        echo "Unsupported legacy DNAT rule; config was not changed: $line" >&2
-        [[ -z "$runtime_file" ]] || rm -f "$runtime_file"
-        return 1
-      fi
-      while IFS= read -r rec; do RECORDS+=("$rec"); done <<< "$parsed"
-    done <<< "$legacy_lines"
-    [[ -z "$runtime_file" ]] || rm -f "$runtime_file"
+    rm -f "$runtime_file"
   fi
 
   # Do not silently change ambiguous legacy mappings for the same local port.
@@ -295,6 +264,75 @@ load_records() {
     seen[$key]="$rec"
   done
   RECORDS=("${unique_records[@]}")
+}
+
+read_records_file() {
+  local file="$1" line parsed rec dnat_lines metadata=0 current=0 expected actual
+  local mss_pattern='^[[:space:]]*comment "nft\.sh TCP_MSS (.*)"$'
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*#[[:space:]]+RULE([[:space:]]|$) ]]; then
+      metadata=1
+      if ! parsed="$(parse_rule_line "$line")"; then
+        echo "Invalid managed rule in $file: $line" >&2
+        return 1
+      fi
+      RECORDS+=("$parsed")
+    elif [[ "$line" == "$MANAGED_BEGIN" ]]; then
+      metadata=1
+    elif [[ "$line" =~ $mss_pattern ]]; then
+      TCP_MSS="${BASH_REMATCH[1]}"
+      if ((current)) || ! valid_mss "$TCP_MSS"; then
+        echo "Invalid or duplicate TCP MSS setting in $file." >&2
+        return 1
+      fi
+      current=1
+    fi
+  done < "$file" || return 1
+
+  if ! awk '
+    /^[[:space:]]*#/ { next }
+    $1 == "table" && !($2 == "ip" && ($3 == "nft_mgr_nat" || $3 == "nft_mgr_filter")) { exit 1 }
+    depth == 0 && NF && $1 != "table" && !($1 == "flush" && $2 == "ruleset") { exit 1 }
+    { text=$0; depth+=gsub(/\{/, "{", text)-gsub(/\}/, "}", text) }
+    END { if (depth != 0) exit 1 }
+  ' "$file"; then
+    if ((metadata)) && is_historical_nat_config "$file"; then
+      HISTORICAL_NAT_CONFIG=1
+      HISTORICAL_NAT_RECORDS=("${RECORDS[@]}")
+    else
+      echo "Config contains other firewall tables/includes; refusing to replace $file." >&2
+      echo "Use NFT_CONF=/etc/nft-forward.conf with repair to import only the running nft_mgr_nat table." >&2
+      return 1
+    fi
+  fi
+  ((metadata)) && return 0
+
+  if ((current)); then
+    # A kernel dump loses the # RULE lines. Recover candidates, then require
+    # the entire table (including masquerade and MSS) to round-trip exactly.
+    dnat_lines="$(awk '$1 == "fib" {
+      $1=$1; sub(/^fib daddr type local /, ""); sub(/ ct label set ct label [|] [0-9]+ /, " "); print
+    }' "$file")" || return 1
+  elif ! dnat_lines="$(legacy_dnat_lines "$file")"; then
+    echo "Refusing to overwrite unrecognized rules in $file." >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if ! parsed="$(parse_legacy_dnat_line "$line")"; then
+      echo "Unsupported DNAT rule; config was not changed: $line" >&2
+      return 1
+    fi
+    while IFS= read -r rec; do RECORDS+=("$rec"); done <<< "$parsed"
+  done <<< "$dnat_lines"
+  if ((current)); then
+    expected="$(render_config /dev/stdout | awk 'NF && $1 !~ /^#/ { $1=$1; print }')" || return 1
+    actual="$(awk 'NF && $1 !~ /^#/ { $1=$1; print }' "$file")" || return 1
+    if [[ "$expected" != "$actual" ]]; then
+      echo "Unsupported rules in $NAT_TABLE; refusing to replace the table." >&2
+      return 1
+    fi
+  fi
 }
 
 legacy_dnat_lines() {
@@ -537,7 +575,7 @@ ensure_ipv4_forwarding() {
   echo "IPv4 forwarding is disabled."
   if confirm "Enable IPv4 forwarding now and persist it? [y/N]: "; then
     if sysctl -w net.ipv4.ip_forward=1 >/dev/null; then
-      echo "net.ipv4.ip_forward=1" > "$SYSCTL_FILE"
+      echo "net.ipv4.ip_forward=1" > "$SYSCTL_FILE" || return 1
       echo "IPv4 forwarding enabled and persisted in $SYSCTL_FILE"
       return 0
     fi
@@ -554,24 +592,6 @@ ensure_ipv4_forwarding() {
 table_exists() {
   local table="$1"
   nft list table ip "$table" >/dev/null 2>&1
-}
-
-chain_exists() {
-  local table="$1" chain="$2"
-  nft list chain ip "$table" "$chain" >/dev/null 2>&1
-}
-
-list_rule_handles_by_comment() {
-  local table="$1" chain="$2" comment="$3"
-  local line marker
-
-  marker="comment \"$comment\""
-  nft -a list chain ip "$table" "$chain" 2>/dev/null | while IFS= read -r line; do
-    [[ "$line" == *"$marker"* ]] || continue
-    if [[ "$line" =~ (^|[[:space:]])handle[[:space:]]+([0-9]+) ]]; then
-      echo "${BASH_REMATCH[2]}"
-    fi
-  done
 }
 
 syntax_check_rules_file() {
@@ -610,88 +630,145 @@ rule_exists() {
   return 1
 }
 
-port_in_use() {
-  local proto="$1"
-  local local_port="$2"
+check_port_available() {
+  local proto="$1" local_port="$2" flags=-ltn listeners
 
   if is_enabled "$NFTMGR_TEST_MODE" || is_enabled "$NFTMGR_SKIP_PORT_CHECK"; then
-    return 1
-  fi
-
-  case "$proto" in
-    tcp)
-      ss -H -ltn "sport = :$local_port" 2>/dev/null | grep -q .
-      ;;
-    udp)
-      ss -H -lun "sport = :$local_port" 2>/dev/null | grep -q .
-      ;;
-    *)
-      return 1
-      ;;
-  esac
-}
-
-apply_docker_forward_rules() {
-  local rec proto local_port remote_ip remote_port source_ip handle comment batch="${2:-}"
-
-  if ! chain_exists "$DOCKER_FILTER_TABLE" "$DOCKER_USER_CHAIN"; then
-    if [[ "${1:-}" == required ]]; then
-      echo "Docker's DOCKER-USER chain is missing; its iptables backend is required." >&2
-      return 1
-    fi
     return 0
   fi
 
-  if [[ -z "$batch" ]]; then
-    batch="$(mktemp)" || return 1
-  fi
-  {
-    for comment in "$FORWARD_JUMP_COMMENT" "$LEGACY_FORWARD_JUMP_COMMENT"; do
-      while IFS= read -r handle; do
-        [[ -n "$handle" ]] && printf 'delete rule ip %s %s handle %s\n' "$DOCKER_FILTER_TABLE" "$DOCKER_USER_CHAIN" "$handle"
-      done < <(list_rule_handles_by_comment "$DOCKER_FILTER_TABLE" "$DOCKER_USER_CHAIN" "$comment")
-    done
-    if chain_exists "$DOCKER_FILTER_TABLE" "$FORWARD_CHAIN"; then
-      printf 'flush chain ip %s %s\n' "$DOCKER_FILTER_TABLE" "$FORWARD_CHAIN"
-      if [[ "${#RECORDS[@]}" -eq 0 ]]; then
-        printf 'delete chain ip %s %s\n' "$DOCKER_FILTER_TABLE" "$FORWARD_CHAIN"
-      fi
-    elif [[ "${#RECORDS[@]}" -gt 0 ]]; then
-      printf 'add chain ip %s %s\n' "$DOCKER_FILTER_TABLE" "$FORWARD_CHAIN"
-    fi
-    for rec in "${RECORDS[@]}"; do
-      read -r proto local_port remote_ip remote_port source_ip <<< "$rec"
-      # Match the tracked DNAT flow in BOTH directions. This excludes unrelated
-      # Docker connections and direct routed traffic to the same remote port.
-      printf 'add rule ip %s %s ct status dnat ct original protocol %s ct original proto-dst %s ct reply ip saddr %s ct reply proto-src %s ' \
-        "$DOCKER_FILTER_TABLE" "$FORWARD_CHAIN" "$proto" "$local_port" "$remote_ip" "$remote_port"
-      if [[ "$source_ip" != "$SOURCE_ANY" ]]; then
-        printf 'ct original ip saddr %s ' "$source_ip"
-      fi
-      printf 'counter accept comment "%s"\n' "$FORWARD_RULE_COMMENT"
-    done
-    if [[ "${#RECORDS[@]}" -gt 0 ]]; then
-      printf 'insert rule ip %s %s jump %s comment "%s"\n' "$DOCKER_FILTER_TABLE" "$DOCKER_USER_CHAIN" "$FORWARD_CHAIN" "$FORWARD_JUMP_COMMENT"
-    fi
-  } >> "$batch"
-  # apply_rules appends this to the NAT transaction, so a failed filter update
-  # cannot leave a new NAT mapping paired with the old saved/filter rules.
-  [[ -z "${2:-}" ]] || return 0
-  if ! nft -f "$batch"; then
-    rm -f "$batch"
+  [[ "$proto" == udp ]] && flags=-lun
+  if ! listeners="$(ss -H "$flags" "sport = :$local_port")"; then
+    echo "Failed to check local port $local_port/$proto." >&2
     return 1
   fi
-  rm -f "$batch"
+  if [[ -n "$listeners" ]]; then
+    echo "Local port $local_port/$proto is already in use." >&2
+    return 1
+  fi
 }
 
 # --- Render / Apply ---
+
+print_dnat_match() {
+  local local_port="$1" remote_ip="$2" remote_port="$3" source_ip="$4"
+  # The label distinguishes an identical DNAT performed by another table.
+  # The conntrack tuples match both directions, even after masquerading.
+  printf 'ct status dnat ct label %s ct original proto-dst %s ct reply ip saddr %s ct reply proto-src %s ' \
+    "$DNAT_LABEL" "$local_port" "$remote_ip" "$remote_port"
+  if [[ "$source_ip" != "$SOURCE_ANY" ]]; then
+    printf 'ct original ip saddr %s ' "$source_ip"
+  fi
+}
+
+render_forward_jump() {
+  local family="$1" chain="$2" state="$3" rules line handle terminal=""
+  local unconditional='^[[:space:]]*(counter )?return( comment ".*")? # handle [0-9]+$'
+  rules="$(nft -as list chain "$family" filter "$chain")" || return 1
+  while IFS= read -r line; do
+    [[ "$line" =~ \#\ handle\ ([0-9]+)$ ]] || continue
+    handle="${BASH_REMATCH[1]}"
+    if [[ "$line" == *"jump $FORWARD_CHAIN comment \"$FORWARD_JUMP_COMMENT\""* ||
+          "$line" == *"jump $FORWARD_CHAIN comment \"$LEGACY_FORWARD_JUMP_COMMENT\""* ]]; then
+      printf 'delete rule %s filter %s handle %s\n' "$family" "$chain" "$handle"
+      continue
+    fi
+    terminal=""
+    [[ "$line" =~ $unconditional ]] && terminal="$handle"
+  done <<< "$rules"
+  [[ "$state" == attach ]] || return 0
+
+  # Never jump ahead of user rules. Older Docker versions end DOCKER-USER
+  # with an unconditional RETURN; newer versions leave the chain open.
+  if [[ "$chain" == "$DOCKER_USER_CHAIN" && -n "$terminal" ]]; then
+    printf 'insert rule %s filter %s position %s ' "$family" "$chain" "$terminal"
+  else
+    printf 'add rule %s filter %s ' "$family" "$chain"
+  fi
+  printf 'jump %s comment "%s"\n' "$FORWARD_CHAIN" "$FORWARD_JUMP_COMMENT"
+}
+
+render_forward_rules() {
+  local mode="${1:-}" inventory family chain state active existing
+  local rec proto local_port remote_ip remote_port source_ip
+  local -A chains=()
+  # Only manage the conventional filter hooks. A separate base chain with
+  # policy accept cannot override a DROP in another base chain.
+  inventory="$(nft -s list chains | awk -v docker="$DOCKER_USER_CHAIN" -v managed="$FORWARD_CHAIN" '
+    $1 == "table" { family=$2; table=$3 }
+    family != "ip" && family != "inet" { next }
+    $1 == "chain" {
+      chain=$2
+      if (table == "filter" && chain == managed) print family, chain, "present"
+      if (family == "ip" && table == "filter" && chain == docker) print family, chain, "attach"
+    }
+    $1 == "type" && $2 == "filter" && $3 == "hook" && $4 == "forward" {
+      if (table == "filter" && (chain == "FORWARD" || chain == "forward"))
+        print family, chain, ($NF == "drop;" ? "attach" : "skip")
+      else if ($NF == "drop;")
+        print "Warning: unmanaged FORWARD DROP in", family, table, chain, "may block forwarding." > "/dev/stderr"
+    }
+  ')" || return 1
+  while read -r family chain state; do
+    [[ -n "$chain" ]] && chains["$family $chain"]="$state"
+  done <<< "$inventory"
+  if [[ -n "${chains["ip $DOCKER_USER_CHAIN"]:-}" ]]; then
+    # Also remove a fallback jump if Docker was installed after initial setup.
+    [[ -z "${chains[ip FORWARD]:-}" ]] || chains["ip FORWARD"]=skip
+  elif [[ "$mode" == restore-docker ]]; then
+    echo "Docker's DOCKER-USER chain is missing; its iptables backend is required." >&2
+    return 1
+  fi
+
+  for family in ip inet; do
+    [[ "$mode" != restore-docker || "$family" == ip ]] || continue
+    active=0
+    existing="${chains["$family $FORWARD_CHAIN"]:-}"
+    if [[ -n "$existing" ]]; then
+      if ! nft -as list chain "$family" filter "$FORWARD_CHAIN" | awk -v family="$family" -v chain="$FORWARD_CHAIN" '
+        !NF || $1 == "table" || $1 == "chain" || $1 == "}" { next }
+        !/comment "(nft_sh_managed_(forward|established)|nft\.sh managed (forward|established))" # handle [0-9]+$/ { exit 1 }
+        { print "delete rule", family, "filter", chain, "handle", $NF }
+      '; then
+        echo "Refusing to replace foreign rules in $family filter $FORWARD_CHAIN." >&2
+        return 1
+      fi
+    fi
+    for chain in FORWARD forward "$DOCKER_USER_CHAIN"; do
+      state="${chains["$family $chain"]:-}"
+      [[ -n "$state" ]] || continue
+      ((${#RECORDS[@]})) || state=skip
+      if [[ "$state" == attach ]]; then
+        if ((active == 0)) && [[ -z "$existing" ]]; then
+          printf 'create chain %s filter %s\n' "$family" "$FORWARD_CHAIN"
+        fi
+        active=1
+      elif [[ -z "$existing" ]]; then
+        continue
+      fi
+      render_forward_jump "$family" "$chain" "$state" || return 1
+    done
+    if ((active == 0)); then
+      if [[ -n "$existing" ]]; then
+        printf 'delete chain %s filter %s\n' "$family" "$FORWARD_CHAIN"
+      fi
+      continue
+    fi
+    for rec in "${RECORDS[@]}"; do
+      read -r proto local_port remote_ip remote_port source_ip <<< "$rec"
+      printf 'add rule %s filter %s ' "$family" "$FORWARD_CHAIN"
+      print_dnat_match "$local_port" "$remote_ip" "$remote_port" "$source_ip"
+      printf 'ct protocol %s counter accept comment "%s"\n' "$proto" "$FORWARD_RULE_COMMENT"
+    done
+  done
+}
 
 render_config() {
   local output_file="${1:-$NFT_CONF}"
   local rec proto local_port remote_ip remote_port source_ip
   local key protos
   local -A grouped_protos=()
-  local -a grouped_order=()
+  local -a grouped_order=() clamp=()
 
   for rec in "${RECORDS[@]}"; do
     read -r proto local_port remote_ip remote_port source_ip <<< "$rec"
@@ -715,21 +792,18 @@ render_config() {
     echo "$MANAGED_END"
     echo
     echo "table ip $NAT_TABLE {"
+    printf '    comment "nft.sh TCP_MSS %s"\n' "$TCP_MSS"
     echo "    chain prerouting {"
     echo "        type nat hook prerouting priority dstnat; policy accept;"
     for key in "${grouped_order[@]}"; do
       IFS='|' read -r local_port remote_ip remote_port source_ip <<< "$key"
       protos="${grouped_protos[$key]}"
-      printf '        '
+      printf '        fib daddr type local '
       [[ "$source_ip" == "$SOURCE_ANY" ]] || printf 'ip saddr %s ' "$source_ip"
-      case "$protos" in
-        "tcp udp"|"udp tcp")
-          printf "meta l4proto { tcp, udp } th dport %s dnat to %s:%s\n" \
-            "$local_port" "$remote_ip" "$remote_port" ;;
-        *)
-          printf "%s dport %s dnat to %s:%s\n" \
-            "$protos" "$local_port" "$remote_ip" "$remote_port" ;;
-      esac
+      [[ "$protos" != *' '* ]] || protos='meta l4proto { tcp, udp } th'
+      # Preserve other conntrack labels and leave routing marks alone.
+      printf '%s dport %s ct label set ct label | %s dnat to %s:%s\n' \
+        "$protos" "$local_port" "$DNAT_LABEL" "$remote_ip" "$remote_port"
     done
     echo "    }"
     echo
@@ -738,16 +812,28 @@ render_config() {
     for key in "${grouped_order[@]}"; do
       IFS='|' read -r local_port remote_ip remote_port source_ip <<< "$key"
       protos="${grouped_protos[$key]}"
-      case "$protos" in
-        "tcp udp"|"udp tcp")
-          printf "        ip daddr %s meta l4proto { tcp, udp } th dport %s masquerade\n" \
-            "$remote_ip" "$remote_port" ;;
-        *)
-          printf "        ip daddr %s %s dport %s masquerade\n" \
-            "$remote_ip" "$protos" "$remote_port" ;;
-      esac
+      if ((TCP_MSS > 0)) && [[ "$protos" == *tcp* ]]; then
+        clamp+=("$key")
+      fi
+      [[ "$protos" != *' '* ]] || protos='{ tcp, udp }'
+      printf '        '
+      print_dnat_match "$local_port" "$remote_ip" "$remote_port" "$source_ip"
+      printf 'ct protocol %s masquerade\n' "$protos"
     done
     echo "    }"
+    if ((${#clamp[@]})); then
+      echo
+      echo "    chain mss {"
+      echo "        type filter hook forward priority mangle; policy accept;"
+      for key in "${clamp[@]}"; do
+        IFS='|' read -r local_port remote_ip remote_port source_ip <<< "$key"
+        printf '        '
+        print_dnat_match "$local_port" "$remote_ip" "$remote_port" "$source_ip"
+        printf 'tcp flags & (syn | rst) == syn tcp option maxseg size > %s tcp option maxseg size set %s\n' \
+          "$TCP_MSS" "$TCP_MSS"
+      done
+      echo "    }"
+    fi
     echo "}"
   } > "$output_file"
 }
@@ -785,7 +871,7 @@ apply_rules() {
   fi
 
   # Prepare the saved config before touching the kernel; replace it atomically
-  # only after the NAT + Docker filter transaction succeeds.
+  # only after the NAT + filter transaction succeeds.
   saved_file="$(mktemp "${NFT_CONF}.new.XXXXXX")" || { rm -f "$tmp_file"; return 1; }
   if ! install -m 644 "$tmp_file" "$saved_file"; then
     rm -f "$tmp_file" "$saved_file"
@@ -803,7 +889,7 @@ apply_rules() {
     rm -f "$batch" "$tmp_file" "$saved_file"
     return 1
   fi
-  if ! apply_docker_forward_rules optional "$batch"; then
+  if ! render_forward_rules >> "$batch"; then
     rm -f "$batch" "$tmp_file" "$saved_file"
     return 1
   fi
@@ -832,6 +918,7 @@ list_rules() {
   local rec proto local_port remote_ip remote_port source_ip
 
   load_records || return 1
+  echo "TCP MSS: $TCP_MSS (0 means disabled)"
   if [[ "${#RECORDS[@]}" -eq 0 ]]; then
     echo "No forwarding rules found."
     return 1
@@ -891,10 +978,7 @@ commit_add_rule() {
       echo "Rule already exists for $local_port/$p."
       return 1
     fi
-    if port_in_use "$p" "$local_port"; then
-      echo "Local port $local_port/$p is already in use."
-      return 1
-    fi
+    check_port_available "$p" "$local_port" || return 1
   done
   for p in "${protocols[@]}"; do
     RECORDS+=("$p $local_port $remote_ip $remote_port $source_ip")
@@ -1111,12 +1195,17 @@ EOF
 }
 
 restore_rules() {
-  local mode="${1:-restore}"
-  command -v nft >/dev/null 2>&1 || { echo "nft is required for auto-restore." >&2; return 1; }
+  local mode="${1:-restore}" batch
   load_records 0 || return 1
+  if is_enabled "$NFTMGR_TEST_MODE"; then
+    echo "Test mode: verified saved rules; $mode skipped."
+    return 0
+  fi
+  command -v nft >/dev/null 2>&1 || { echo "nft is required for auto-restore." >&2; return 1; }
   if [[ "$mode" == restore-docker ]]; then
     # Docker restarts only need the filter chain. Leave NAT/conntrack intact.
-    apply_docker_forward_rules required
+    batch="$(render_forward_rules "$mode")" || return 1
+    nft -f - <<< "$batch"
   else
     sysctl -w net.ipv4.ip_forward=1 >/dev/null || return 1
     apply_rules
@@ -1161,12 +1250,21 @@ cli_apply_rules() {
   load_records || return 1
   ensure_nftables_installed || return 1
   ensure_ipv4_forwarding || return 1
-  with_lock commit_apply_rules
+  with_lock commit_apply_rules "$@"
 }
 
 commit_apply_rules() {
   load_records || return 1
+  TCP_MSS="${1:-$TCP_MSS}"
   apply_rules
+}
+
+cli_set_mss() {
+  if (($# != 1)) || ! valid_mss "$1"; then
+    echo "Invalid TCP MSS. Use 0 to disable or 536-9000." >&2
+    return 1
+  fi
+  cli_apply_rules "$1"
 }
 
 # --- CLI support ---
@@ -1179,6 +1277,7 @@ Usage:
   $0 add PORT [PROTO] IP[:RPORT] [SOURCE_IP]
                                   Add a forwarding rule
   $0 del NUMBER [-y]              Delete a rule by number
+  $0 set-mss MSS                  Limit TCP MSS for forwarded connections (536-9000, 0=off)
   $0 apply                        Re-apply rules from config
   $0 repair                       Repair/import old rules and enable automatic recovery
   $0 restore                      Non-interactive boot recovery (installed service)
@@ -1267,14 +1366,16 @@ show_menu() {
 4) Apply/reload rules
 5) Repair rules / enable boot and Docker restart recovery
 6) Install nftables
+7) Set TCP MSS (0=disable)
 0) Exit
 EOF
 }
 
 interactive_main() {
+  local choice mss
   while true; do
     show_menu
-    read -r -p "Select: " choice
+    read -r -p "Select: " choice || return 0
     case "$choice" in
       1) add_rule || true ;;
       2) list_rules || true ;;
@@ -1282,6 +1383,10 @@ interactive_main() {
       4) cli_apply_rules || true ;;
       5) with_lock repair_rules || true ;;
       6) ensure_nftables_installed || true ;;
+      7)
+        read -r -p "TCP MSS (0=disable, 536-9000): " mss || return 0
+        cli_set_mss "$mss" || true
+        ;;
       0|q|Q|quit|exit) exit 0 ;;
       *) echo "Invalid selection." ;;
     esac
@@ -1302,6 +1407,10 @@ main() {
     del|delete)
       shift
       cli_delete_rule "$@"
+      ;;
+    set-mss)
+      shift
+      cli_set_mss "$@"
       ;;
     apply)
       cli_apply_rules

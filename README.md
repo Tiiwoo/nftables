@@ -6,10 +6,12 @@
 
 | 脚本 | 场景 | SNAT 方式 | 独立 table |
 |------|------|-----------|------------|
-| `nft.sh` | 通用公网出口 | `masquerade` | `nft_mgr_nat` |
-| `nft-po0.sh` | 专线/内网固定源 IP | `snat to $RELAY_LAN_IP` | `nft_po0_nat` / `nft_po0_filter` |
+| `nft.sh` | 公网 VPS、已有默认出口的 IEPL | `masquerade` | `nft_mgr_nat` |
+| `nft-po0.sh` | 需要指定内网源 IP 的专线 | `snat to $RELAY_LAN_IP` | `nft_po0_nat` / `nft_po0_filter` |
 
 > 每台机器只用其中一个脚本，不要混用。
+
+例如，上海入口机转发到东京 VPS 的流量已经默认走东京出口，就用 `nft.sh`。脚本按系统路由选择出接口，不改路由。若运营商在东京再做一次 NAT，VPS 看到的是运营商的出口地址。
 
 ## 功能
 
@@ -29,7 +31,7 @@
 curl -fsSL https://raw.githubusercontent.com/Tiiwoo/nftables/main/nft.sh -o nft.sh
 chmod +x nft.sh
 
-# 专线模式
+# 指定内网源 IP
 curl -fsSL https://raw.githubusercontent.com/Tiiwoo/nftables/main/nft-po0.sh -o nft-po0.sh
 chmod +x nft-po0.sh
 ```
@@ -40,7 +42,7 @@ chmod +x nft-po0.sh
 
 ```bash
 sudo ./nft.sh        # 通用模式
-sudo ./nft-po0.sh    # 专线模式
+sudo ./nft-po0.sh    # 指定内网源 IP
 ```
 
 ### 命令行模式
@@ -51,16 +53,23 @@ sudo ./nft-po0.sh    # 专线模式
 sudo ./nft.sh list                          # 列出规则
 sudo ./nft.sh add 10086 172.81.1.1:33333    # 添加规则 (both tcp+udp)
 sudo ./nft.sh add 10086 tcp 172.81.1.1      # 添加规则 (tcp only, 远端端口=本机端口)
+sudo ./nft.sh add 29595 192.0.2.2:19595 198.51.100.8  # 只允许该来源 IP
 sudo ./nft.sh del 1                         # 删除规则 #1 (需确认)
 sudo ./nft.sh del 1 -y                      # 删除规则 #1 (跳过确认)
+sudo ./nft.sh set-mss 1400                  # 可选：限制 TCP MSS，取值 536 到 9000
+sudo ./nft.sh set-mss 0                     # 关闭 MSS 限制（默认）
 sudo ./nft.sh apply                         # 重新应用规则
 sudo ./nft.sh repair                        # 修复旧规则，并启用开机 / Docker 重启恢复
 sudo ./nft.sh help                          # 显示帮助
 ```
 
+新装机器先 `add`，再运行一次 `repair`（菜单选 `5`）启用开机恢复。`nft.sh` 默认写入 `/etc/nft-forward.conf`，保留 Debian 自带的 `/etc/nftables.conf`。没有独立文件时，脚本会沿用能识别的旧版 `nft.sh` 配置。显式指定 `NFT_CONF` 时始终用指定路径。
+
+线路正常时保持 MSS 限制关闭。若确认路径 MTU 偏小，可用 `set-mss` 或在菜单中选 `7`。脚本只调低转发连接中 SYN 和 SYN-ACK 上过大的 MSS，不影响 UDP。`list` 会显示当前设置。
+
 ### 升级已有 nft.sh 规则
 
-将新版 `nft.sh` 放到服务器后，运行一次：
+将新版 `nft.sh` 放到服务器后，运行一次以下命令。旧连接没有新版的连接跟踪标签，依赖脚本放行的客户端可能需要重连。
 
 ```bash
 sudo bash ./nft.sh repair
@@ -70,30 +79,36 @@ sudo bash ./nft.sh repair
 
 1. 读取配置里的旧版 `# RULE` 记录（四字段和带来源 IP 的五字段均支持），并兼容最早版本生成的 `table ip nat` 配置。没有记录时，尝试识别 `nft_mgr_nat` 中旧版单独 TCP/UDP 或合并协议的 DNAT 规则及对应 masquerade；配置缺失时可从运行中的同名表恢复。
 2. 备份原配置为 `${NFT_CONF}.bak.XXXXXX`，再保存为带完整管理记录的配置。不支持的裸表语法、冲突记录或包含其他防火墙表的文件会报错并停止，避免覆盖未知配置。
-3. 持久化 IPv4 forwarding，重新应用 NAT，并在 Docker 的 `DOCKER-USER` 中挂接脚本自己的 `nft_mgr_forward` 链。仅允许对应 DNAT 映射及回包，保留来源 IP 限制；不改 Docker 的默认 `DROP` 策略，也不删除其他用户规则。
+3. 持久化 IPv4 转发，重新应用 NAT，按需挂接 `nft_mgr_forward` 链。只放行脚本管理的连接和回包，不改防火墙默认策略。
 4. 安装固定路径的脚本副本 `/usr/local/libexec/nft-forward`、`nft-forward.service`，以及 Docker drop-in `docker.service.d/50-nft-forward.conf`。安装时不重启 Docker 或 nftables。
 
 开机时，恢复服务在 Docker 前恢复 NAT。Docker 每次启动成功后，`ExecStartPost` 重建放行链；该钩子只更新过滤规则，不重建 NAT。两者都从同一份保存配置读取，后续 `add` / `del` / `apply` 无需再安装钩子。恢复命令不询问输入，并通过锁避免与手工修改并发；等待交互确认时不占用锁，确认后重新读取当前规则。重复运行不会叠加跳转规则。钩子出错会记入 Docker 日志，不会阻止 Docker 自身启动。
 
 最早版本的 `nat` 表只有在配置和运行中的整表都能确认为该版本生成的规则时才会迁移。若旧表已混入 Docker 或其他规则，会停止并保留原状，避免删除其他组件的配置。
 
-新装机器在添加规则后也需运行一次 `repair`（或交互菜单选 `5`）。以后更新脚本时，再运行 `repair` 即可更新固定路径副本和服务。
-
-如果 `/etc/nftables.conf` 还包含其他防火墙配置，可以用独立文件接管运行中的旧规则：
+如果旧版 `nft_mgr_nat` 和其他防火墙表混在 `/etc/nftables.conf` 中，先确认旧规则正在运行，且独立文件尚不存在，再从内核导入：
 
 ```bash
 sudo env NFT_CONF=/etc/nft-forward.conf bash ./nft.sh repair
-# 此后手工管理时也使用同一 NFT_CONF：
-sudo env NFT_CONF=/etc/nft-forward.conf bash ./nft.sh list
+sudo bash ./nft.sh list
 ```
 
-仅导入脚本自己的 `nft_mgr_nat`，不会导入或修改 PO0、Docker 的 NAT 表。此机制针对系统级 `docker.service` 的 **iptables-nft 后端**；不适用于 rootless Docker、iptables-legacy 或 Docker 的原生 nftables 后端。
+这只导入 `nft_mgr_nat`，不会改动混合配置文件。请核对原文件，避免以后重载系统防火墙时再次加载旧映射。
+
+### FORWARD 放行范围
+
+- Docker 使用系统级 `docker.service` 和 **iptables-nft 后端**时，脚本在 `DOCKER-USER` 的用户规则之后挂接放行链。如果末尾有无条件 `RETURN`，跳转放在它之前。已有的 `DROP` 优先。Docker 恢复钩子不支持 rootless、iptables-legacy 或 Docker 原生 nftables 后端。
+- 对于 `ip filter` 和 `inet filter` 表中默认策略为 `DROP` 的 `FORWARD` 或 `forward` 基链，脚本把跳转加在链末尾，保留显式拒绝规则。若已有 `DOCKER-USER`，脚本不会再给 `ip filter FORWARD` 加第二个跳转。
+- 其他表或链的 `forward` 默认策略若为 `DROP`，脚本会提示链名，留给管理员处理。规则加载成功不代表这些链允许流量通过。
 
 验证和排错：
 
 ```bash
 systemctl is-enabled nft-forward.service
 systemctl cat nft-forward.service docker.service
+nft list table ip nft_mgr_nat
+nft list chains
+# 使用 Docker 时：
 nft list chain ip filter DOCKER-USER
 nft list chain ip filter nft_mgr_forward
 journalctl -u nft-forward.service -u docker.service -b --no-pager
@@ -101,7 +116,7 @@ journalctl -u nft-forward.service -u docker.service -b --no-pager
 
 请使用 `nft.sh apply` 或 `systemctl reload nft-forward.service` 重载转发，避免手工导出整个 ruleset 覆盖配置或通过 nftables 服务清空其他组件的规则。若以前手工添加过临时放行规则，`repair` 会保留它们，需要自行核对后删除。
 
-**nft-po0.sh 额外支持：**
+**nft-po0.sh 的设置命令：**
 
 ```bash
 sudo ./nft-po0.sh set-ip 10.100.1.1        # 设置 RELAY_LAN_IP
@@ -110,10 +125,10 @@ sudo ./nft-po0.sh set-mss 1400             # 设置 TCP MSS (0=关闭)
 
 ### 快速添加格式
 
-添加规则时（交互式或命令行）支持一行输入：
+添加规则时（交互式或命令行）支持一行输入。末尾的 `SOURCE_IP` 仅适用于 `nft.sh`，不填则允许任意来源：
 
 ```
-PORT [PROTO] IP[:RPORT]
+PORT [PROTO] IP[:RPORT] [SOURCE_IP]
 ```
 
 | 输入 | 效果 |
@@ -128,13 +143,12 @@ PORT [PROTO] IP[:RPORT]
 
 ### nft.sh（通用）
 
-- DNAT 将本机端口流量转发到远端
-- SNAT 使用 `masquerade`（自动取出口 IP）
-- 适合普通公网 VPS
+- DNAT 只匹配发往本机 IPv4 地址的指定端口。仅经过本机、目的地址为其他机器的同端口流量保持原样。
+- `masquerade` 自动使用出接口地址。脚本用连接跟踪标签 `ct label 127` 和原始、应答方向的地址及端口识别自己的映射，保留其他标签和路由标记。请为脚本保留标签位 127。
 
-### nft-po0.sh（专线）
+### nft-po0.sh（固定源 IP）
 
-- DNAT 同上
+- DNAT 按端口匹配
 - SNAT 使用固定 `snat to $RELAY_LAN_IP`（专线内网 IP）
 - 启动时如果已有 `RELAY_LAN_IP` 配置，直接加载并跳过询问
 - 支持 TCP MSS 钳制（默认 1452，`0` 关闭），防止 MTU 不匹配导致断流
@@ -174,7 +188,7 @@ table ip nft_po0_filter {
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `NFT_CONF` | `/etc/nftables.conf` | nftables 配置文件路径 |
+| `NFT_CONF` | `nft.sh` 新装用 `/etc/nft-forward.conf`，`nft-po0.sh` 用 `/etc/nftables.conf` | 配置文件路径 |
 | `SYSCTL_FILE` | `/etc/sysctl.d/99-nft-*.conf` | IPv4 forwarding 持久化文件 |
 | `NFTMGR_TEST_MODE` | `0` | 测试模式，不实际执行 nft / systemctl |
 | `NFTMGR_SKIP_ROOT_CHECK` | `0` | 跳过 root 权限检查 |
@@ -186,7 +200,7 @@ table ip nft_po0_filter {
 
 ## 测试模式
 
-不下发 nft 规则、不动 systemctl，用于安全地演练脚本逻辑：
+测试模式仍会写配置，请用 `NFT_CONF` 指定临时文件。`nft.sh` 不执行 `nft`、`sysctl` 或 `systemctl`，`restore` 和 `restore-docker` 只检查保存的记录。
 
 ```bash
 # 通用
@@ -202,8 +216,7 @@ NFTMGR_TEST_MODE=1 NFTMGR_SKIP_ROOT_CHECK=1 NFT_CONF=/tmp/nft-test.conf ./nft.sh
 
 ## 注意事项
 
-- 两个脚本默认都写入 `/etc/nftables.conf`，同一台机器只用一个
-- 生产环境建议先备份：`sudo cp /etc/nftables.conf /etc/nftables.conf.bak.$(date +%F-%H%M%S)`
+- 升级前备份正在使用的配置文件。更新 `nft.sh` 后运行一次 `repair`，更新开机恢复用的脚本副本。
 - 需要 bash 4.0+（关联数组支持）
 - 需要 `ss`（iproute2）用于端口占用检测
 - `nft.sh` 自动恢复需要 systemd、`flock`（util-linux）和 `sysctl`（procps），路径配置须为绝对路径

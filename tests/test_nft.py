@@ -142,6 +142,57 @@ class ForwardingTests(unittest.TestCase):
                  and item["rule"].get("comment") == "nft_sh_managed_forward_jump"]
         self.assertEqual(len(jumps), 1)
 
+    def test_default_path_keeps_debian_firewall_and_finds_legacy_config(self):
+        env = self.env.copy()
+        del env["NFT_CONF"]
+        system = Path("/etc/nftables.conf")
+        managed = Path("/etc/nft-forward.conf")
+        stock = system.read_bytes()
+        self.addCleanup(system.write_bytes, stock)
+        self.assertFalse(managed.exists())
+        self.addCleanup(managed.unlink, missing_ok=True)
+        run("nft", "-f", str(system))
+        before = run("nft", "-as", "list", "table", "inet", "filter").stdout
+        self.script("add", "30001", "192.0.2.1:443", "-y", env=env)
+        self.assertIn("# RULE tcp 30001", managed.read_text())
+        self.assertEqual(system.read_bytes(), stock)
+        self.assertEqual(run("nft", "-as", "list", "table", "inet", "filter").stdout, before)
+
+        self.legacy()
+        system.write_bytes(self.conf.read_bytes())
+        self.assertIn("30001/tcp", self.script("list", env=env).stdout)
+        managed.unlink()
+        self.script("apply", env=env)
+        self.assertIn("# RULE tcp 29595", system.read_text())
+        self.assertFalse(managed.exists())
+        system.write_text("# RULE tcp 30002 192.0.2.1 443\n")
+        self.assertIn("30002/tcp", self.script("list", env=env).stdout)
+
+    def test_test_mode_recovery_never_invokes_system_tools(self):
+        self.metadata()
+        log = self.tmp / "calls"
+        for cmd in ("nft", "sysctl", "systemctl"):
+            stub = self.tmp / cmd
+            stub.write_text(f'#!/bin/sh\necho "$0 $*" >> {log}\nexit 1\n')
+            stub.chmod(0o755)
+        env = dict(self.env, NFTMGR_TEST_MODE="1", PATH=f"{self.tmp}:{os.environ['PATH']}")
+        self.script("repair", env=env)
+        for cmd in ("restore", "restore-docker"):
+            with self.subTest(cmd=cmd):
+                self.script(cmd, env=env)
+        self.assertFalse(log.exists())
+        self.assertFalse(Path(self.env["SYSCTL_FILE"]).exists())
+
+    def test_add_requires_confirmation_and_successful_port_check(self):
+        args = ("bash", str(SCRIPT), "add", "29595", "tcp", "192.0.2.1:80")
+        self.assertNotEqual(run(*args, env=self.env, input="", check=False).returncode, 0)
+        ss = self.tmp / "ss"
+        ss.write_text("#!/bin/sh\nexit 1\n")
+        ss.chmod(0o755)
+        env = dict(self.env, PATH=f"{self.tmp}:{os.environ['PATH']}")
+        self.assertNotEqual(run(*args, "-y", env=env, check=False).returncode, 0)
+        self.assertFalse(self.conf.exists())
+
     def test_old_four_field_records_and_backup(self):
         self.metadata()
         old = self.conf.read_text()
@@ -466,9 +517,9 @@ fi
         self.server = subprocess.Popen(["ip", "netns", "exec", "nft-server", "python3", "-u", "-c", """
 import socketserver, threading
 class TCP(socketserver.BaseRequestHandler):
- def handle(self): self.request.sendall(self.request.recv(100))
+ def handle(self): self.request.sendall(self.request.recv(100) + self.client_address[0].encode())
 class UDP(socketserver.BaseRequestHandler):
- def handle(self): self.request[1].sendto(self.request[0], self.client_address)
+ def handle(self): self.request[1].sendto(self.request[0] + self.client_address[0].encode(), self.client_address)
 tcp = socketserver.ThreadingTCPServer(('0.0.0.0', 19595), TCP)
 udp = socketserver.ThreadingUDPServer(('0.0.0.0', 19595), UDP)
 threading.Thread(target=tcp.serve_forever, daemon=True).start()
@@ -477,16 +528,147 @@ udp.serve_forever()
 """], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.assertEqual(self.server.stdout.readline().strip(), "ready")
 
-    def probe(self, proto, host="10.88.1.1", port=29595, success=True):
+    def probe(self, proto, host="10.88.1.1", port=29595, success=True, peer="10.88.2.1"):
         code = f"""import socket
 s=socket.socket(socket.AF_INET, socket.SOCK_{'STREAM' if proto == 'tcp' else 'DGRAM'})
 s.settimeout(0.6)
 s.connect(({host!r}, {port}))
 s.send(b'hello')
-assert s.recv(100)==b'hello'
+print(s.recv(100).decode())
 """
         result = run("ip", "netns", "exec", "nft-client", "python3", "-c", code, check=False)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        if success:
+            self.assertEqual(result.stdout.strip(), f"hello{peer}")
+
+    def test_only_local_managed_dnat_gets_masquerade(self):
+        self.network()
+        run("nft", "delete", "table", "ip", "filter")
+        self.script("add", "29595", "10.88.2.2:19595", "-y")
+        for proto in ("tcp", "udp"):
+            self.probe(proto)
+            with self.subTest(transit=proto):
+                self.probe(proto, host="10.88.2.2", success=False)  # transit to an unopened port
+            with self.subTest(direct=proto):
+                self.probe(proto, host="10.88.2.2", port=19595, peer="10.88.1.2")
+
+        # A different firewall can DNAT the same port to the very same backend.
+        run("nft", "-f", "-", input="""table ip other {
+ chain pre {
+  type nat hook prerouting priority -101; policy accept;
+  ip daddr 10.88.2.99 tcp dport 29595 dnat to 10.88.2.2:19595
+ }
+}
+""")
+        self.probe("tcp", host="10.88.2.99", peer="10.88.1.2")
+        run(str(DOCKER_SETUP))
+        self.script("restore-docker")
+        self.probe("tcp")
+        self.probe("tcp", host="10.88.2.99", success=False)
+
+    def test_docker_user_deny_precedes_managed_jump(self):
+        self.network()
+        self.metadata(target="10.88.2.2")
+        for terminal_return in (True, False):
+            with self.subTest(terminal_return=terminal_return):
+                run(str(DOCKER_SETUP))
+                if not terminal_return:
+                    run("iptables-nft", "-F", "DOCKER-USER")
+                run("iptables-nft", "-I", "DOCKER-USER", "1", "-s", "10.88.1.2", "-p", "tcp", "-j", "DROP")
+                self.script("apply")
+                self.script("restore-docker")
+                self.assert_single_jump()
+                self.probe("udp")
+                self.probe("tcp", success=False)
+                self.assert_drop()
+
+    def test_non_docker_drop_chains_only_allow_managed_flows(self):
+        self.network()
+        run("nft", "delete", "table", "ip", "filter")
+        run("iptables-nft", "-P", "FORWARD", "DROP")
+        run("nft", "add", "table", "inet", "filter")
+        run("nft", "add", "chain", "inet", "filter", "forward", "{ type filter hook forward priority 0; policy drop; }")
+        self.metadata(target="10.88.2.2")
+        self.script("apply")
+        self.script("restore")
+        self.probe("tcp")
+        self.probe("udp")
+        self.probe("tcp", host="10.88.2.2", port=19595, success=False)
+        run("nft", "add", "rule", "inet", "filter", "forward", "tcp", "dport", "19595", "drop")
+        self.script("apply")
+        self.probe("tcp", success=False)
+        self.probe("udp")
+        self.assert_drop()
+        self.script("del", "1", "-y")
+        self.script("del", "1", "-y")
+        for family in ("ip", "inet"):
+            rules = run("nft", "-s", "list", "table", family, "filter").stdout
+            self.assertIn("policy drop", rules)
+            self.assertNotIn("nft_mgr_forward", rules)
+        self.assertIn("tcp dport 19595 drop", rules)
+
+    def test_custom_drop_chain_is_reported_but_not_modified(self):
+        run("nft", "add", "table", "inet", "site")
+        run("nft", "add", "chain", "inet", "site", "guard_forward", "{ type filter hook forward priority 5; policy drop; }")
+        before = run("nft", "-as", "list", "table", "inet", "site").stdout
+        self.metadata()
+        self.assertIn("inet site guard_forward", self.script("apply").stderr)
+        self.assertEqual(run("nft", "-as", "list", "table", "inet", "site").stdout, before)
+
+    def test_foreign_rule_in_managed_chain_stops_nat_and_filter_update(self):
+        self.metadata()
+        self.script("apply")
+        run("nft", "add", "rule", "ip", "filter", "nft_mgr_forward", "tcp", "dport", "443", "drop")
+        before = run("nft", "-as", "list", "ruleset").stdout
+        saved = self.conf.read_bytes()
+        self.assertNotEqual(self.script("del", "1", "-y", check=False).returncode, 0)
+        self.assertEqual(self.conf.read_bytes(), saved)
+        self.assertEqual(run("nft", "-as", "list", "ruleset").stdout, before)
+
+    def test_optional_mss_is_scoped_bidirectional_and_recoverable(self):
+        self.network()
+        run("nft", "delete", "table", "ip", "filter")
+        run("nft", "-f", "-", input="""table ip observe {
+ chain forward {
+  type filter hook forward priority -140; policy accept;
+  ct direction original tcp flags syn tcp option maxseg size 1320 counter
+  ct direction reply tcp flags syn tcp option maxseg size 1320 counter
+  ct direction original tcp flags syn tcp option maxseg size 1200 counter
+ }
+}
+""")
+
+        def observed():
+            data = json.loads(run("nft", "-j", "list", "chain", "ip", "observe", "forward").stdout)
+            return [expr["counter"]["packets"] for item in data["nftables"] if "rule" in item
+                    for expr in item["rule"]["expr"] if "counter" in expr]
+
+        self.metadata(target="10.88.2.2", source="10.88.1.2")
+        self.script("apply")
+        self.assertNotIn("maxseg", self.conf.read_text())
+        for value in ("535", "9001", "bad"):
+            self.assertNotEqual(self.script("set-mss", value, check=False).returncode, 0)
+        self.script("set-mss", "1320")
+        self.script("add", "29596", "udp", "10.88.2.2:19595", "-y")
+        self.script("restore")
+        saved = self.conf.read_text()
+        self.conf.unlink()
+        self.script("repair")
+        self.assertEqual(self.conf.read_text(), saved)
+        self.probe("tcp")
+        self.probe("udp")
+        self.probe("tcp", host="10.88.2.2", port=19595, peer="10.88.1.2")
+        self.assertEqual(observed(), [1, 1, 0])
+        run("ip", "-n", "nft-client", "route", "add", "10.88.1.1/32", "dev", "p-client", "advmss", "1200")
+        self.probe("tcp")
+        self.assertEqual(observed(), [1, 2, 1])
+        self.script("set-mss", "0")
+        self.probe("tcp")
+        self.assertEqual(observed(), [1, 2, 2])
+        run("nft", "add", "rule", "ip", "nft_mgr_nat", "postrouting", "counter")
+        self.conf.unlink()
+        self.assertNotEqual(self.script("repair", check=False).returncode, 0)
+        self.assertFalse(self.conf.exists())
 
     def test_tcp_udp_forward_and_reply_with_drop_policy(self):
         self.network()
