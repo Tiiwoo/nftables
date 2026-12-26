@@ -44,7 +44,7 @@ require_root() {
 confirm() {
   local prompt="$1"
   local answer answer_lower
-  read -r -p "$prompt" answer
+  read -r -p "$prompt" answer || return 1
   answer_lower="$(to_lower "$answer")"
   case "$answer_lower" in
     y|yes) return 0 ;;
@@ -55,7 +55,7 @@ confirm() {
 confirm_default_yes() {
   local prompt="$1"
   local answer answer_lower
-  read -r -p "$prompt" answer
+  read -r -p "$prompt" answer || return 1
   answer_lower="$(to_lower "$answer")"
   case "$answer_lower" in
     ""|y|yes) return 0 ;;
@@ -65,8 +65,7 @@ confirm_default_yes() {
 
 valid_port() {
   local p="$1"
-  [[ "$p" =~ ^[0-9]+$ ]] || return 1
-  ((p >= 1 && p <= 65535))
+  [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && ((p <= 65535))
 }
 
 valid_ipv4() {
@@ -74,19 +73,17 @@ valid_ipv4() {
   local -a octets
   local o
 
+  [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || return 1
   IFS='.' read -r -a octets <<< "$ip"
-  [[ "${#octets[@]}" -eq 4 ]] || return 1
-
   for o in "${octets[@]}"; do
-    [[ "$o" =~ ^[0-9]+$ ]] || return 1
-    ((o >= 0 && o <= 255)) || return 1
+    [[ "$o" =~ ^(0|[1-9][0-9]{0,2})$ ]] && ((o <= 255)) || return 1
   done
 }
 
 valid_mss() {
   local mss="$1"
-  [[ "$mss" =~ ^[0-9]+$ ]] || return 1
-  ((mss == 0 || (mss >= 536 && mss <= 9000)))
+  [[ "$mss" == 0 ]] && return 0
+  [[ "$mss" =~ ^[1-9][0-9]{2,3}$ ]] && ((mss >= 536 && mss <= 9000))
 }
 
 format_rule() {
@@ -162,55 +159,61 @@ parse_rule_line() {
   echo "$proto $local_port $remote_ip $remote_port"
 }
 
-load_records() {
-  local line parsed
-  RECORDS=()
-  [[ -f "$NFT_CONF" ]] || return 0
-
-  while IFS= read -r line; do
-    parsed="$(parse_rule_line "$line" || true)"
-    [[ -n "$parsed" ]] && RECORDS+=("$parsed")
-  done < "$NFT_CONF"
+config_statements() {
+  awk 'NF && $1 !~ /^#/ { $1=$1; print }'
 }
 
-load_relay_lan_ip() {
-  local line
-  local matched_ip
-  RELAY_LAN_IP=""
-  [[ -f "$NFT_CONF" ]] || return 0
-
-  while IFS= read -r line; do
-    if [[ "$line" =~ ^define[[:space:]]+RELAY_LAN_IP[[:space:]]*=[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+) ]]; then
-      matched_ip="${BASH_REMATCH[1]}"
-      if valid_ipv4 "$matched_ip"; then
-        RELAY_LAN_IP="$matched_ip"
-        return 0
-      fi
-    fi
-  done < "$NFT_CONF"
-}
-
-load_tcp_mss() {
-  local line
-  local matched_mss
-  TCP_MSS="$DEFAULT_MSS"
-  [[ -f "$NFT_CONF" ]] || return 0
-
-  while IFS= read -r line; do
-    if [[ "$line" =~ ^define[[:space:]]+TCP_MSS[[:space:]]*=[[:space:]]*([0-9]+) ]]; then
-      matched_mss="${BASH_REMATCH[1]}"
-      if valid_mss "$matched_mss"; then
-        TCP_MSS="$matched_mss"
-        return 0
-      fi
-    fi
-  done < "$NFT_CONF"
+read_config() {
+  [[ ! -L "$NFT_CONF" ]] || return 1
+  if [[ -e "$NFT_CONF" ]]; then
+    [[ -f "$NFT_CONF" ]] || return 1
+    cat -- "$NFT_CONF"
+  fi
 }
 
 load_state() {
-  load_records
-  load_relay_lan_ip
-  load_tcp_mss
+  local line parsed proto port body=0 expected actual
+  local -A seen=()
+  RECORDS=()
+  RELAY_LAN_IP=""
+  TCP_MSS=""
+  SAVED_CONFIG="$(read_config)" || return 1
+  if [[ -z "$SAVED_CONFIG" ]]; then
+    TCP_MSS="$DEFAULT_MSS"
+    valid_mss "$TCP_MSS"
+    return
+  fi
+
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^[[:space:]]*#[[:space:]]*RULE([[:space:]]|$) ]]; then
+      parsed="$(parse_rule_line "$line")" || return 1
+      read -r proto port _ <<< "$parsed"
+      [[ -z "${seen["$proto $port"]:-}" ]] || return 1
+      seen["$proto $port"]=1
+      RECORDS+=("$parsed")
+    elif [[ "$line" =~ ^[[:space:]]*define[[:space:]]+RELAY_LAN_IP[[:space:]]*=[[:space:]]*([0-9.]+)[[:space:]]*$ ]]; then
+      [[ -z "$RELAY_LAN_IP" ]] || return 1
+      RELAY_LAN_IP="${BASH_REMATCH[1]}"
+    elif [[ "$line" =~ ^[[:space:]]*define[[:space:]]+TCP_MSS[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$ ]]; then
+      [[ -z "$TCP_MSS" ]] || return 1
+      TCP_MSS="${BASH_REMATCH[1]}"
+    elif [[ ! "$line" =~ ^[[:space:]]*(#|$) || "$line" == '# Managed by nft-po0.sh '* ]]; then
+      body=1
+    fi
+  done <<< "$SAVED_CONFIG"
+  valid_ipv4 "$RELAY_LAN_IP" || return 1
+  TCP_MSS="${TCP_MSS:-$DEFAULT_MSS}"
+  valid_mss "$TCP_MSS" || return 1
+
+  # Settings and records alone are importable. A rendered file must match
+  # all its statements, including SNAT and MSS, before it can be replaced.
+  ((body)) || return 0
+  actual="$(config_statements <<< "$SAVED_CONFIG")" || return 1
+  expected="$(render_config | config_statements)" || return 1
+  [[ "$actual" == "$expected" ]] && return 0
+  # The first scoped release emitted separate meta l4proto rules.
+  expected="$(render_config split | config_statements)" || return 1
+  [[ "$actual" == "$expected" ]]
 }
 
 # --- RELAY_LAN_IP / TCP_MSS management ---
@@ -221,20 +224,12 @@ ensure_relay_lan_ip() {
     return 0
   fi
 
-  read -r -p "Relay LAN IP (SNAT source IP): " input
+  read -r -p "Relay LAN IP (SNAT source IP): " input || return 1
   if ! valid_ipv4 "$input"; then
     echo "Invalid Relay LAN IP."
     return 1
   fi
   RELAY_LAN_IP="$input"
-}
-
-ensure_tcp_mss() {
-  if valid_mss "$TCP_MSS"; then
-    return 0
-  fi
-  TCP_MSS="$DEFAULT_MSS"
-  return 0
 }
 
 set_relay_lan_ip() {
@@ -312,7 +307,7 @@ ensure_ipv4_forwarding() {
   echo "IPv4 forwarding is disabled."
   if confirm "Enable IPv4 forwarding now and persist it? [y/N]: "; then
     if sysctl -w net.ipv4.ip_forward=1 >/dev/null; then
-      echo "net.ipv4.ip_forward=1" > "$SYSCTL_FILE"
+      echo "net.ipv4.ip_forward=1" > "$SYSCTL_FILE" || return 1
       echo "IPv4 forwarding enabled and persisted in $SYSCTL_FILE"
       return 0
     fi
@@ -324,51 +319,15 @@ ensure_ipv4_forwarding() {
   return 1
 }
 
-# --- nft operations ---
-
-table_exists() {
-  local table="$1"
-  nft list table ip "$table" >/dev/null 2>&1
-}
-
-delete_table_if_exists() {
-  local table="$1"
-  if table_exists "$table"; then
-    nft delete table ip "$table"
-  fi
-}
-
-syntax_check_rules_file() {
-  local input_file="$1"
-  local check_file check_nat check_filter
-
-  check_file="$(mktemp)"
-  check_nat="${NAT_TABLE}_check_${RANDOM}_$$"
-  check_filter="${FILTER_TABLE}_check_${RANDOM}_$$"
-
-  sed \
-    -e "s/table ip ${NAT_TABLE}/table ip ${check_nat}/g" \
-    -e "s/table ip ${FILTER_TABLE}/table ip ${check_filter}/g" \
-    "$input_file" > "$check_file"
-
-  if ! nft -c -f "$check_file"; then
-    rm -f "$check_file"
-    return 1
-  fi
-
-  rm -f "$check_file"
-  return 0
-}
-
 # --- Rule checks ---
 
 rule_exists() {
   local proto="$1"
   local local_port="$2"
-  local rec p l ip r
+  local rec p l
 
   for rec in "${RECORDS[@]}"; do
-    read -r p l ip r <<< "$rec"
+    read -r p l _ <<< "$rec"
     if [[ "$p" == "$proto" && "$l" == "$local_port" ]]; then
       return 0
     fi
@@ -376,25 +335,22 @@ rule_exists() {
   return 1
 }
 
-port_in_use() {
-  local proto="$1"
-  local local_port="$2"
+check_port_available() {
+  local proto="$1" local_port="$2" flags=-ltn listeners
 
   if is_enabled "$NFTMGR_TEST_MODE" || is_enabled "$NFTMGR_SKIP_PORT_CHECK"; then
-    return 1
+    return 0
   fi
 
-  case "$proto" in
-    tcp)
-      ss -H -ltn "sport = :$local_port" 2>/dev/null | grep -q .
-      ;;
-    udp)
-      ss -H -lun "sport = :$local_port" 2>/dev/null | grep -q .
-      ;;
-    *)
-      return 1
-      ;;
-  esac
+  [[ "$proto" == udp ]] && flags=-lun
+  if ! listeners="$(ss -H "$flags" "sport = :$local_port")"; then
+    echo "Failed to check local port $local_port/$proto." >&2
+    return 1
+  fi
+  if [[ -n "$listeners" ]]; then
+    echo "Local port $local_port/$proto is already in use." >&2
+    return 1
+  fi
 }
 
 # --- Render / Apply ---
@@ -430,7 +386,7 @@ build_dest_ip_set() {
 }
 
 render_config() {
-  local output_file="${1:-$NFT_CONF}"
+  local layout="${1:-current}"
   local rec proto local_port remote_ip remote_port
   local key protos dest_set
   local -A grouped_protos=()
@@ -439,6 +395,10 @@ render_config() {
   for rec in "${RECORDS[@]}"; do
     read -r proto local_port remote_ip remote_port <<< "$rec"
     key="${local_port}|${remote_ip}|${remote_port}"
+    if [[ "$layout" == split ]]; then
+      key+="|$proto"
+      proto="meta l4proto $proto $proto"
+    fi
     if [[ -z "${grouped_protos[$key]:-}" ]]; then
       grouped_protos[$key]="$proto"
       grouped_order+=("$key")
@@ -466,7 +426,7 @@ render_config() {
     echo "    chain prerouting {"
     echo "        type nat hook prerouting priority dstnat; policy accept;"
     for key in "${grouped_order[@]}"; do
-      IFS='|' read -r local_port remote_ip remote_port <<< "$key"
+      IFS='|' read -r local_port remote_ip remote_port _ <<< "$key"
       protos="${grouped_protos[$key]}"
       case "$protos" in
         "tcp udp"|"udp tcp")
@@ -482,7 +442,7 @@ render_config() {
     echo "    chain postrouting {"
     echo "        type nat hook postrouting priority srcnat; policy accept;"
     for key in "${grouped_order[@]}"; do
-      IFS='|' read -r local_port remote_ip remote_port <<< "$key"
+      IFS='|' read -r local_port remote_ip remote_port _ <<< "$key"
       protos="${grouped_protos[$key]}"
       case "$protos" in
         "tcp udp"|"udp tcp")
@@ -505,58 +465,54 @@ render_config() {
     fi
     echo "    }"
     echo "}"
-  } > "$output_file"
+  }
 }
 
-apply_rules() {
-  local tmp_file
+apply_rules() (
+  local saved_file batch="" rendered current
+  ensure_nftables_installed || return 1
+  ensure_relay_lan_ip || return 1
 
-  if ! ensure_nftables_installed; then
+  # A prompt or package installation may have left a different config here.
+  if ! current="$(read_config)" || [[ "$current" != "$SAVED_CONFIG" ]]; then
+    echo "$NFT_CONF changed or became unreadable. Reload it before retrying." >&2
     return 1
   fi
-  if ! ensure_relay_lan_ip; then
-    return 1
+
+  # Stage on the destination filesystem before touching either live table.
+  rendered="$(render_config)" || return 1
+  saved_file="$(mktemp -- "${NFT_CONF}.new.XXXXXX")" || return 1
+  trap 'rm -f -- "$saved_file" "$batch"' EXIT
+  printf '%s\n' "$rendered" > "$saved_file" || return 1
+  if [[ -f "$NFT_CONF" ]]; then
+    chmod --reference="$NFT_CONF" "$saved_file" || return 1
+  else
+    chmod 644 "$saved_file" || return 1
   fi
-  ensure_tcp_mss
 
-  tmp_file="$(mktemp)"
-  render_config "$tmp_file"
-
-  if is_enabled "$NFTMGR_TEST_MODE"; then
-    if ! install -m 644 "$tmp_file" "$NFT_CONF"; then
-      rm -f "$tmp_file"
-      echo "Failed to write config file: $NFT_CONF"
+  if ! is_enabled "$NFTMGR_TEST_MODE"; then
+    batch="$(mktemp)" || return 1
+    # add is idempotent, so delete works even on first use. Check and submit
+    # the exact same transaction; never delete the two tables separately.
+    printf 'add table ip %s\ndelete table ip %s\n' \
+      "$NAT_TABLE" "$NAT_TABLE" "$FILTER_TABLE" "$FILTER_TABLE" > "$batch" || return 1
+    cat "$saved_file" >> "$batch" || return 1
+    if ! nft -c -f "$batch" || ! nft -f "$batch"; then
+      echo "Failed to replace nft rules. Saved config not changed." >&2
       return 1
     fi
-    rm -f "$tmp_file"
+  fi
+
+  if ! mv -fT -- "$saved_file" "$NFT_CONF"; then
+    echo "Failed to persist $NFT_CONF. Active rules may differ from the saved config." >&2
+    return 1
+  fi
+  if is_enabled "$NFTMGR_TEST_MODE"; then
     echo "Test mode: config rendered to $NFT_CONF (nft apply skipped)."
-    return 0
+  else
+    echo "Rules applied and persisted successfully."
   fi
-
-  if ! syntax_check_rules_file "$tmp_file"; then
-    rm -f "$tmp_file"
-    echo "nft config check failed. Existing config not changed."
-    return 1
-  fi
-
-  delete_table_if_exists "$NAT_TABLE"
-  delete_table_if_exists "$FILTER_TABLE"
-
-  if ! nft -f "$tmp_file"; then
-    rm -f "$tmp_file"
-    echo "Failed to apply nft rules."
-    return 1
-  fi
-
-  if ! install -m 644 "$tmp_file" "$NFT_CONF"; then
-    rm -f "$tmp_file"
-    echo "Rules are active, but failed to persist config to $NFT_CONF"
-    return 1
-  fi
-
-  rm -f "$tmp_file"
-  echo "Rules applied and persisted successfully."
-}
+)
 
 # --- Core operations ---
 
@@ -598,10 +554,7 @@ add_rule_impl() {
       echo "Rule already exists for $local_port/$p."
       return 1
     fi
-    if port_in_use "$p" "$local_port"; then
-      echo "Local port $local_port/$p is already in use."
-      return 1
-    fi
+    check_port_available "$p" "$local_port" || return 1
   done
 
   echo "Add rule: $local_port/$proto_input -> $remote_ip:$remote_port"
@@ -612,11 +565,11 @@ add_rule_impl() {
     fi
   fi
 
+  ensure_ipv4_forwarding || return 1
   for p in "${protocols[@]}"; do
     RECORDS+=("$p $local_port $remote_ip $remote_port")
   done
 
-  ensure_ipv4_forwarding || true
   apply_rules
 }
 
@@ -630,7 +583,6 @@ add_rule() {
   if ! ensure_relay_lan_ip; then
     return 1
   fi
-  ensure_tcp_mss
 
   echo "Quick add format: PORT [PROTO] IP[:RPORT] (e.g. 10086 172.81.1.1:33333)"
   read -r -p "Quick add (or Enter for step-by-step): " quick_input
@@ -726,12 +678,16 @@ enable_nftables_service() {
     echo "Test mode: skip systemctl enable/start."
     return 0
   fi
+  if [[ "$NFT_CONF" != /etc/nftables.conf ]]; then
+    echo "nftables.service reads /etc/nftables.conf. Configure boot loading for $NFT_CONF separately." >&2
+    return 1
+  fi
   if ! command -v systemctl >/dev/null 2>&1; then
     echo "systemctl not found on this system."
     return 1
   fi
 
-  systemctl enable --now nftables
+  systemctl enable --now nftables || return 1
   echo "nftables service enabled and started."
 }
 
@@ -791,7 +747,6 @@ cli_add_rule() {
   if ! require_relay_lan_ip_cli; then
     return 1
   fi
-  ensure_tcp_mss
 
   if ! parsed="$(parse_quick_input "${rule_args[*]}")"; then
     echo "Invalid arguments. Example: $0 add 10086 172.81.1.1:33333"
@@ -843,9 +798,8 @@ cli_set_ip() {
     return 1
   fi
   RELAY_LAN_IP="$ip"
+  apply_rules || return 1
   echo "RELAY_LAN_IP set to $RELAY_LAN_IP"
-  ensure_tcp_mss
-  apply_rules
 }
 
 cli_set_mss() {
@@ -862,8 +816,8 @@ cli_set_mss() {
     return 1
   fi
   TCP_MSS="$mss"
+  apply_rules || return 1
   echo "TCP MSS set to $TCP_MSS"
-  apply_rules
 }
 
 # --- Menu ---
@@ -889,14 +843,15 @@ EOF
 interactive_main() {
   while true; do
     show_menu
-    read -r -p "Select: " choice
+    read -r -p "Select: " choice || return 0
     case "$choice" in
       1) set_relay_lan_ip || true ;;
       2) set_tcp_mss || true ;;
-      3) add_rule || true ;;
+      # Keep failed edits out of the menu's in-memory records.
+      3) if (add_rule); then load_state || return 1; fi ;;
       4) list_rules || true ;;
-      5) delete_rule || true ;;
-      6) ensure_ipv4_forwarding || true; apply_rules || true ;;
+      5) if (delete_rule); then load_state || return 1; fi ;;
+      6) if ensure_ipv4_forwarding && apply_rules; then load_state || return 1; fi ;;
       7) enable_nftables_service || true ;;
       8) ensure_nftables_installed || true ;;
       0|q|Q|quit|exit) exit 0 ;;
@@ -909,41 +864,39 @@ main() {
   require_root
 
   case "${1:-}" in
+    help|--help|-h) show_usage; return 0 ;;
+  esac
+  if ! load_state; then
+    echo "Invalid or unrelated configuration in $NFT_CONF. Refusing to replace it. Use a dedicated NFT_CONF for nft-po0.sh." >&2
+    return 1
+  fi
+
+  case "${1:-}" in
     list)
-      load_state
       list_rules
       ;;
     add)
       shift
-      load_state
       cli_add_rule "$@"
       ;;
     del|delete)
       shift
-      load_state
       cli_delete_rule "$@"
       ;;
     apply)
-      load_state
       if ! require_relay_lan_ip_cli; then
         exit 1
       fi
-      ensure_ipv4_forwarding || true
+      ensure_ipv4_forwarding || return 1
       apply_rules
       ;;
     set-ip)
-      load_state
       cli_set_ip "${2:-}"
       ;;
     set-mss)
-      load_state
       cli_set_mss "${2:-}"
       ;;
-    help|--help|-h)
-      show_usage
-      ;;
     "")
-      load_state
       if valid_ipv4 "$RELAY_LAN_IP"; then
         echo "Loaded RELAY_LAN_IP: $RELAY_LAN_IP, TCP MSS: $TCP_MSS"
       else

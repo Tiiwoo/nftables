@@ -63,7 +63,9 @@ sudo ./nft.sh repair                        # 修复旧规则，并启用开机 
 sudo ./nft.sh help                          # 显示帮助
 ```
 
-新装机器先 `add`，再运行一次 `repair`（菜单选 `5`）启用开机恢复。`nft.sh` 默认写入 `/etc/nft-forward.conf`，保留 Debian 自带的 `/etc/nftables.conf`。没有独立文件时，脚本会沿用能识别的旧版 `nft.sh` 配置。显式指定 `NFT_CONF` 时始终用指定路径。
+新装机器先 `add`，再运行一次 `repair`（菜单选 `5`）启用开机恢复。`add` 成功后若发现 `nft-forward.service` 未启用，只会提示运行 `repair`，不会自行安装服务。
+
+`nft.sh` 默认写入 `/etc/nft-forward.conf`，保留 Debian 自带的 `/etc/nftables.conf`。没有独立文件时，脚本会沿用能识别的旧版 `nft.sh` 配置。显式指定 `NFT_CONF` 时始终用指定路径。
 
 线路正常时保持 MSS 限制关闭。若确认路径 MTU 偏小，可用 `set-mss` 或在菜单中选 `7`。脚本只调低转发连接中 SYN 和 SYN-ACK 上过大的 MSS，不影响 UDP。`list` 会显示当前设置。
 
@@ -122,6 +124,10 @@ journalctl -u nft-forward.service -u docker.service -b --no-pager
 sudo ./nft-po0.sh set-ip 10.100.1.1        # 设置 RELAY_LAN_IP
 sudo ./nft-po0.sh set-mss 1400             # 设置 TCP MSS (0=关闭)
 ```
+
+如果 `/etc/nftables.conf` 已有系统防火墙规则，请保留原文件，每次都指定同一个独立配置文件，例如 `sudo env NFT_CONF=/etc/nft-po0.conf ./nft-po0.sh set-ip 10.100.1.1`。系统的 `nftables.service` 默认不读这个路径，需另行配置开机加载。
+
+`nft-po0.sh` 一次提交 `nft_po0_nat` 和 `nft_po0_filter` 两张表，成功后才替换配置文件。它兼容旧版独立表中分开的 TCP/UDP 规则。最早使用共享 `ip nat`、`ip filter` 和 `flush ruleset` 的配置需先手工核对、迁移，脚本不会覆盖。
 
 ### 快速添加格式
 
@@ -217,6 +223,7 @@ NFTMGR_TEST_MODE=1 NFTMGR_SKIP_ROOT_CHECK=1 NFT_CONF=/tmp/nft-test.conf ./nft.sh
 ## 注意事项
 
 - 升级前备份正在使用的配置文件。更新 `nft.sh` 后运行一次 `repair`，更新开机恢复用的脚本副本。
+- 请用脚本增删转发，不要只修改生成文件里的 `# RULE`。两个脚本都会核对新版配置里的记录和实际规则，发现不一致时会停止。请先核对备份，再恢复一致的配置。
 - 需要 bash 4.0+（关联数组支持）
 - 需要 `ss`（iproute2）用于端口占用检测
 - `nft.sh` 自动恢复需要 systemd、`flock`（util-linux）和 `sysctl`（procps），路径配置须为绝对路径
@@ -229,7 +236,7 @@ NFTMGR_TEST_MODE=1 NFTMGR_SKIP_ROOT_CHECK=1 NFT_CONF=/tmp/nft-test.conf ./nft.sh
 docker build -f tests/Dockerfile -t nft-forward-test .
 docker run -d --name nft-forward-test --privileged --cgroupns=private \
   --tmpfs /run --tmpfs /run/lock -v "$PWD:/work:ro" -w /work nft-forward-test
-docker exec nft-forward-test shellcheck nft.sh
+docker exec nft-forward-test shellcheck nft.sh nft-po0.sh
 docker exec nft-forward-test python3 tests/test_nft.py -v
 docker exec nft-forward-test python3 tests/test_nft.py --prepare-reboot
 docker restart nft-forward-test

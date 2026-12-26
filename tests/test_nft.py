@@ -13,6 +13,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "nft.sh"
+PO0 = SCRIPT.with_name("nft-po0.sh")
 UNIT_DIR = Path("/etc/systemd/system")
 DOCKER_SETUP = Path("/var/tmp/nft-test-docker-start")
 
@@ -153,7 +154,9 @@ class ForwardingTests(unittest.TestCase):
         self.addCleanup(managed.unlink, missing_ok=True)
         run("nft", "-f", str(system))
         before = run("nft", "-as", "list", "table", "inet", "filter").stdout
-        self.script("add", "30001", "192.0.2.1:443", "-y", env=env)
+        result = self.script("add", "30001", "192.0.2.1:443", "-y", env=env)
+        self.assertIn("repair", result.stderr)
+        self.assertFalse((UNIT_DIR / "nft-forward.service").exists())
         self.assertIn("# RULE tcp 30001", managed.read_text())
         self.assertEqual(system.read_bytes(), stock)
         self.assertEqual(run("nft", "-as", "list", "table", "inet", "filter").stdout, before)
@@ -177,6 +180,7 @@ class ForwardingTests(unittest.TestCase):
             stub.chmod(0o755)
         env = dict(self.env, NFTMGR_TEST_MODE="1", PATH=f"{self.tmp}:{os.environ['PATH']}")
         self.script("repair", env=env)
+        self.script("add", "29596", "tcp", "192.0.2.1:80", "-y", env=env)
         for cmd in ("restore", "restore-docker"):
             with self.subTest(cmd=cmd):
                 self.script(cmd, env=env)
@@ -192,6 +196,13 @@ class ForwardingTests(unittest.TestCase):
         env = dict(self.env, PATH=f"{self.tmp}:{os.environ['PATH']}")
         self.assertNotEqual(run(*args, "-y", env=env, check=False).returncode, 0)
         self.assertFalse(self.conf.exists())
+
+        run("bash", str(PO0), "set-ip", "10.88.2.1", env=self.env)
+        saved = self.conf.read_bytes()
+        args = ("bash", str(PO0), "add", "29595", "tcp", "192.0.2.1:80")
+        self.assertNotEqual(run(*args, env=self.env, input="", check=False).returncode, 0)
+        self.assertNotEqual(run(*args, "-y", env=env, check=False).returncode, 0)
+        self.assertEqual(self.conf.read_bytes(), saved)
 
     def test_old_four_field_records_and_backup(self):
         self.metadata()
@@ -408,6 +419,88 @@ exec /usr/sbin/nft "$@"
         self.conf.write_text(content)
         self.assertNotEqual(self.script("repair", check=False).returncode, 0)
         self.assertEqual(self.conf.read_text(), content)
+
+    def test_restore_refuses_inconsistent_saved_records(self):
+        self.metadata()
+        self.script("apply")
+        original = self.conf.read_text()
+        before = run("nft", "-as", "list", "ruleset").stdout
+        for changed in (original.replace("# RULE udp 29595", "# RULE udp 29596"),
+                        original.replace('comment "nft.sh TCP_MSS 0"', ''),
+                        original.replace("# RULE tcp", "# removed tcp")):
+            with self.subTest():
+                self.conf.write_text(changed)
+                self.assertNotEqual(self.script("restore", check=False).returncode, 0)
+                self.assertEqual(self.conf.read_text(), changed)
+                self.assertEqual(run("nft", "-as", "list", "ruleset").stdout, before)
+
+    def test_po0_imports_scoped_split_rules_without_changing_docker(self):
+        before = run("nft", "-as", "list", "table", "ip", "filter").stdout
+        self.conf.write_text("define RELAY_LAN_IP = 10.88.2.1\ndefine TCP_MSS = 1320\n"
+                             "# RULE tcp 29595 10.88.2.2 19595\n")
+        self.conf.chmod(0o600)
+        run("bash", str(PO0), "apply", env=self.env)
+        # Revision 20d27c3 used a redundant protocol qualifier in both NAT chains.
+        self.conf.write_text(self.conf.read_text().replace("tcp dport", "meta l4proto tcp tcp dport"))
+        run("bash", str(PO0), "add", "29595", "udp", "10.88.2.2:19595", "-y", env=self.env)
+        self.assertIn("meta l4proto { tcp, udp } th dport 29595", self.conf.read_text())
+        self.assertIn("maxseg size set 1320", run("nft", "list", "table", "ip", "nft_po0_filter").stdout)
+        run("bash", str(PO0), "set-mss", "0", env=self.env)
+        self.assertNotIn("maxseg", run("nft", "list", "table", "ip", "nft_po0_filter").stdout)
+        self.assertEqual(run("nft", "list", "table", "ip", "nft_po0_nat").stdout.count("dnat to"), 1)
+        self.assertEqual(run("nft", "-as", "list", "table", "ip", "filter").stdout, before)
+        self.assertEqual(self.conf.stat().st_mode & 0o777, 0o600)
+
+    def test_po0_staging_failure_does_not_touch_live_tables(self):
+        before = run("nft", "-as", "list", "ruleset").stdout
+        env = dict(self.env, NFT_CONF=str(self.tmp / "missing" / "nftables.conf"))
+        result = run("bash", str(PO0), "set-ip", "10.88.2.1", env=env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(run("nft", "-as", "list", "ruleset").stdout, before)
+
+    def test_po0_rejects_corrupt_config_before_applying(self):
+        run("bash", str(PO0), "set-ip", "10.88.2.1", env=self.env)
+        run("bash", str(PO0), "add", "29595", "10.88.2.2:19595", "-y", env=self.env)
+        original = self.conf.read_text()
+        before = run("nft", "-as", "list", "ruleset").stdout
+        for changed in (original.replace("# RULE tcp 29595", "# RULE tcp invalid"),
+                        original.replace("# RULE udp 29595", "# RULE udp 29596"),
+                        original.replace("define TCP_MSS = 1452", "define TCP_MSS = 1452oops"),
+                        original + "define RELAY_LAN_IP = 10.88.2.99\n",
+                        original + "# RULE tcp 29595 192.0.2.1 80\n",
+                        original.replace("snat to $RELAY_LAN_IP", "masquerade"),
+                        original + "table inet other { }\n"):
+            with self.subTest():
+                self.conf.write_text(changed)
+                result = run("bash", str(PO0), "apply", env=self.env, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.conf.read_text(), changed)
+                self.assertEqual(run("nft", "-as", "list", "ruleset").stdout, before)
+
+    def test_po0_failed_replacement_keeps_nat_and_mss_working(self):
+        self.network()
+        run("nft", "delete", "table", "ip", "filter")
+        run("bash", str(PO0), "set-ip", "10.88.2.1", env=self.env)
+        run("bash", str(PO0), "add", "29595", "10.88.2.2:19595", "-y", env=self.env)
+        saved = self.conf.read_bytes()
+        before = run("nft", "-as", "list", "ruleset").stdout
+        wrapper = self.tmp / "nft"
+        wrapper.write_text("""#!/bin/bash
+if [[ "$1" == -f ]]; then
+  { cat "$2"; echo 'deliberately invalid transaction'; } | /usr/sbin/nft -f -
+else
+  exec /usr/sbin/nft "$@"
+fi
+""")
+        wrapper.chmod(0o755)
+        env = dict(self.env, PATH=f"{self.tmp}:{os.environ['PATH']}")
+        result = run("bash", str(PO0), "set-mss", "1320", env=env, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.conf.read_bytes(), saved)
+        self.assertFalse(list(self.tmp.glob("nftables.conf.new.*")))
+        self.assertEqual(run("nft", "-as", "list", "ruleset").stdout, before)
+        self.probe("tcp")
+        self.probe("udp")
 
     def test_failed_nat_replacement_leaves_running_table_intact(self):
         self.metadata()
@@ -735,7 +828,8 @@ print(s.recv(100).decode())
         self.metadata()
         self.script("repair")
         worker = self.pending_command("add", "29596", "tcp", "209.209.59.174:19595")
-        self.script("add", "29597", "tcp", "209.209.59.174:19595", "-y")
+        result = self.script("add", "29597", "tcp", "209.209.59.174:19595", "-y")
+        self.assertNotIn("repair", result.stderr)
         output, error = worker.communicate("y\n", timeout=5)
         self.assertEqual(worker.returncode, 0, output + error)
         self.assertIn("# RULE tcp 29597", self.conf.read_text())

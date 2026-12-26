@@ -267,7 +267,7 @@ load_records() {
 }
 
 read_records_file() {
-  local file="$1" line parsed rec dnat_lines metadata=0 current=0 expected actual
+  local file="$1" line parsed rec dnat_lines metadata=0 current=0 modern_rules=0 expected actual
   local mss_pattern='^[[:space:]]*comment "nft\.sh TCP_MSS (.*)"$'
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" =~ ^[[:space:]]*#[[:space:]]+RULE([[:space:]]|$) ]]; then
@@ -286,8 +286,15 @@ read_records_file() {
         return 1
       fi
       current=1
+    elif [[ "$line" =~ ^[[:space:]]*(fib[[:space:]]+daddr|ct[[:space:]]+status[[:space:]]+dnat|comment[[:space:]]+\"nft\.sh) ]]; then
+      modern_rules=1
     fi
   done < "$file" || return 1
+
+  if ((modern_rules && !current)); then
+    echo "Missing or invalid TCP MSS setting in $file." >&2
+    return 1
+  fi
 
   if ! awk '
     /^[[:space:]]*#/ { next }
@@ -305,31 +312,32 @@ read_records_file() {
       return 1
     fi
   fi
-  ((metadata)) && return 0
 
-  if ((current)); then
-    # A kernel dump loses the # RULE lines. Recover candidates, then require
-    # the entire table (including masquerade and MSS) to round-trip exactly.
-    dnat_lines="$(awk '$1 == "fib" {
-      $1=$1; sub(/^fib daddr type local /, ""); sub(/ ct label set ct label [|] [0-9]+ /, " "); print
-    }' "$file")" || return 1
-  elif ! dnat_lines="$(legacy_dnat_lines "$file")"; then
-    echo "Refusing to overwrite unrecognized rules in $file." >&2
-    return 1
-  fi
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    if ! parsed="$(parse_legacy_dnat_line "$line")"; then
-      echo "Unsupported DNAT rule; config was not changed: $line" >&2
+  if ((!metadata)); then
+    # Only infer records from a bare table. Never fill gaps in saved metadata.
+    if ((current)); then
+      dnat_lines="$(awk '$1 == "fib" {
+        $1=$1; sub(/^fib daddr type local /, ""); sub(/ ct label set ct label [|] [0-9]+ /, " "); print
+      }' "$file")" || return 1
+    elif ! dnat_lines="$(legacy_dnat_lines "$file")"; then
+      echo "Refusing to overwrite unrecognized rules in $file." >&2
       return 1
     fi
-    while IFS= read -r rec; do RECORDS+=("$rec"); done <<< "$parsed"
-  done <<< "$dnat_lines"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      if ! parsed="$(parse_legacy_dnat_line "$line")"; then
+        echo "Unsupported DNAT rule; config was not changed: $line" >&2
+        return 1
+      fi
+      while IFS= read -r rec; do RECORDS+=("$rec"); done <<< "$parsed"
+    done <<< "$dnat_lines"
+  fi
   if ((current)); then
+    # Both saved records and kernel dumps must reproduce the entire modern table.
     expected="$(render_config /dev/stdout | awk 'NF && $1 !~ /^#/ { $1=$1; print }')" || return 1
     actual="$(awk 'NF && $1 !~ /^#/ { $1=$1; print }' "$file")" || return 1
     if [[ "$expected" != "$actual" ]]; then
-      echo "Unsupported rules in $NAT_TABLE; refusing to replace the table." >&2
+      echo "Rules in $file do not match the managed records; refusing to replace $NAT_TABLE." >&2
       return 1
     fi
   fi
@@ -962,7 +970,10 @@ add_rule_impl() {
 
   ensure_nftables_installed || return 1
   ensure_ipv4_forwarding || return 1
-  with_lock commit_add_rule "$local_port" "$proto_input" "$remote_ip" "$remote_port" "$source_ip"
+  with_lock commit_add_rule "$local_port" "$proto_input" "$remote_ip" "$remote_port" "$source_ip" || return 1
+  if ! is_enabled "$NFTMGR_TEST_MODE" && ! systemctl is-enabled --quiet nft-forward.service 2>/dev/null; then
+    echo "Warning: boot recovery is not enabled. Run '$0 repair' to restore forwarding after boot and Docker restarts." >&2
+  fi
 }
 
 commit_add_rule() {
